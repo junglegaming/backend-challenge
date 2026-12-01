@@ -196,7 +196,7 @@ Todas as variáveis são validadas com zod na inicialização ([`src/infrastruct
 | `SQS_MAX_ATTEMPTS` · `SQS_RETRY_BASE_SECONDS` · `SQS_RETRY_MAX_SECONDS` | 5 · 1 · 60 | retry com backoff antes da DLQ |
 | `SQS_POLLERS` · `SQS_VISIBILITY_TIMEOUT_SECONDS` | 2 · 30 | |
 | `REFERENCE_MAX_ATTEMPTS` · `REFERENCE_RETRY_BASE_MS` · `REFERENCE_RETRY_MAX_MS` | 12 · 500 · 60000 | janela de cerca de 5 min para a referência chegar |
-| `OUTBOX_POLL_INTERVAL_MS` · `OUTBOX_BATCH_SIZE` | 250 · 50 | |
+| `OUTBOX_POLL_INTERVAL_MS` · `OUTBOX_BATCH_SIZE` · `OUTBOX_PUBLISH_LANES` | 250 · 100 · 4 | lanes publicam em paralelo, cada agregado sempre na mesma lane |
 | `SHUTDOWN_TIMEOUT_MS` | 25000 | prazo do shutdown gracioso |
 
 ## Estrutura
