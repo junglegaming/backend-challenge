@@ -1,746 +1,229 @@
-# Technical Challenge — Distributed Wagering Processor
+# Distributed Wagering Processor
 
-## Bem-vindo à Jungle Gaming 🦧
+Serviço financeiro que processa `BET`, `WIN`, `LOSS`, `REFUND` e `ROLLBACK` vindos de provedores de jogos, por HTTP e por SQS. O serviço continua correto quando as mensagens chegam **duplicadas**, **fora de ordem** ou ao **mesmo tempo em várias instâncias**, e quando processos morrem no meio do caminho.
 
-A **Jungle Gaming** é uma software house especializada em iGaming — desenvolvemos plataformas de cassino online com tecnologia de ponta: NestJS, Bun, TanStack, DDD e arquitetura orientada a eventos. Somos apaixonados por engenharia de software e acreditamos que grandes produtos nascem de grandes times.
-
-Este desafio é a porta de entrada para fazer parte desse time. Ele foi desenhado para refletir problemas reais do nosso dia a dia: sistemas distribuídos, tempo real, precisão monetária, experiência de usuário e arquitetura bem pensada.
-
-Não esperamos perfeição — esperamos raciocínio claro, código limpo e decisões justificadas. Mostre como você pensa e como você constrói.
-
----
-
-## 1. Visão geral
-
-Construa um serviço financeiro distribuído que processe transações de apostas recebidas de múltiplos provedores de jogos.
-
-Este desafio **não** avalia CRUD nem familiaridade superficial com NestJS. A avaliação é centrada em:
-
-- correção financeira;
-- concorrência entre múltiplas instâncias;
-- idempotência persistente;
-- consistência entre saldo materializado e ledger;
-- processamento assíncrono e recuperação após falhas;
-- clareza das decisões técnicas.
-
-O sistema deve permanecer correto quando mensagens forem **duplicadas**, entregues **fora de ordem** ou processadas **simultaneamente**.
-
----
-
-## 2. Autenticação — a cargo do candidato
-
-Esta seção vem antes do resto justamente para você dimensionar o timebox: **autenticação não vale pontos** na tabela de avaliação (seção 14) e não deve competir com correção financeira, concorrência e idempotência. O desafio **não prescreve** um mecanismo — a escolha, o desenho e a implementação são de sua responsabilidade, e serão discutidos na apresentação.
-
-Se você implementar, a expectativa é **integrar um Identity Provider externo**, não escrever autenticação artesanal. Nada de tabela própria de usuários com hash de senha. Sugestões que sobem bem em Docker Compose:
-
-**Keycloak** (mais comum no mercado, OIDC completo) e **Zitadel** (mais leve, API-first) são pontos de partida razoáveis; qualquer IdP equivalente serve.
-
-Se você optar por **não** implementar, isso é aceito: documente a decisão no `ARCHITECTURE.md`, descreva o desenho que adotaria e deixe o ponto de extensão explícito no código (por exemplo um `AuthGuard` no-op ou um `ProviderIdentityPort`).
-
-Escopo do que a autenticação **não** cobre neste desafio: os endpoints de health ficam abertos, e mensagens vindas da fila são tratadas como canal interno confiável — mas a identidade do provedor contida na mensagem continua sujeita às mesmas validações de domínio.
-
----
-
-## 3. Contexto do domínio
-
-Provedores enviam operações associadas a uma rodada:
-
-```
-BET → WIN | LOSS | REFUND | ROLLBACK
-```
-
-A entrega é **at-least-once**. Portanto assuma que:
-
-- a mesma operação pode chegar várias vezes;
-- uma operação dependente pode chegar antes da operação referenciada;
-- várias instâncias podem tocar a mesma wallet ao mesmo tempo;
-- o processo pode morrer antes ou depois do commit;
-- eventos podem ser publicados mais de uma vez;
-- PostgreSQL e SQS podem ficar temporariamente indisponíveis.
-
-**Invariantes globais:** o sistema não pode duplicar créditos, duplicar débitos, perder eventos confirmados ou permitir saldo negativo.
-
----
-
-## 4. Stack
-
-### Obrigatória
-
-| Item | Escolha |
+| Documento | Conteúdo |
 |---|---|
-| Runtime / package manager / test runner | **Bun 1.x** |
-| Linguagem | **TypeScript** em modo estrito |
-| Framework | **NestJS** |
-| Banco | **PostgreSQL** |
-| Mensageria | **AWS SQS** via **LocalStack** ou **MiniStack** |
-| Orquestração local | **Docker Compose** |
-| Migrations | versionadas e reversíveis |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | decisões, trade-offs, interpretações das regras, taxonomia de falhas e limitações |
+| [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md) | teste de carga: ambiente, metodologia, resultados e análise |
+| [`docs/CHALLENGE.md`](docs/CHALLENGE.md) | enunciado original do desafio |
 
-### ORM
+**Stack:** Bun 1.4 · TypeScript estrito · NestJS 12 · MikroORM 7 · PostgreSQL 18 · AWS SQS (LocalStack 4.11) · Docker Compose · pino · Prometheus (prom-client) · zod.
 
-Use **uma** das opções:
+## Garantias, em uma frase cada
 
-- **MikroORM — preferencial** (Unit of Work e Identity Map explícitos, `EntityManager.transactional()`, `LockMode`);
-- **TypeORM** — aceito.
+- **Dinheiro exato:** `Money` guarda centavos em `bigint`. Os contratos usam string decimal com 2 casas e o banco usa `NUMERIC(20,2)`. Nenhum `number` toca em dinheiro.
+- **Concorrência:** cada operação trava a linha da wallet (`SELECT … FOR UPDATE`). Isso serializa a mesma wallet entre todas as instâncias sem bloquear as outras, e o `UPDATE` ainda é protegido por versão.
+- **Invariantes no schema:**
+  - saldo nunca negativo;
+  - ledger append-only e encadeado;
+  - reversão única;
+  - transação terminal imutável;
+  - saldo materializado igual ao último lançamento, conferido por *constraint triggers* no `COMMIT`.
+- **Idempotência persistente:** `Idempotency-Key` mais um `payloadHash` (SHA-256 de JSON canônico). O replay devolve a resposta original, com o mesmo status HTTP. Payload diferente com a mesma chave é conflito (409). No SQS existe também uma inbox por `(consumerName, messageId)`.
+- **Atomicidade:** inbox, transação, saldo, ledger e outbox vão numa única transação SQL. O ack da mensagem SQS só acontece depois do commit.
+- **Eventos:** a transactional outbox é publicada por um relay com `FOR UPDATE SKIP LOCKED`. Funciona com vários publicadores, a entrega é at-least-once e o `eventId` serve de chave de deduplicação.
+- **Falhas:**
+  - erro transitório tem retry com backoff exponencial;
+  - mensagem inválida ou conflitante vai para a DLQ com o motivo anexado;
+  - erro permanente vira `FAILED`, que é auditável;
+  - no SIGTERM, o consumidor termina o que está processando e devolve o resto à fila.
 
-**Prisma e outros ORMs estão fora do escopo.** A escolha, o mapeamento do `Money` e a estratégia transacional adotada devem ser justificados em `ARCHITECTURE.md`.
+## Como rodar
 
-## 5. Restrições invioláveis
+Pré-requisitos: **Docker** (Compose v2) e **Bun 1.4.x** (`brew install oven-sh/bun/bun` ou `curl -fsSL https://bun.sh/install | bash`).
 
-1. Não usar `number`, `float` ou `double` para dinheiro.
-2. Não usar cache em memória como garantia de idempotência.
-3. Não confiar apenas em SQS FIFO para garantir consistência.
-4. Não publicar eventos antes do commit da transação financeira.
-5. Não sobrescrever nem excluir lançamentos do ledger.
-6. Não usar lock global compartilhado por todas as wallets.
-7. Não implementar saldo como `read → calculate → update` sem controle de concorrência.
-8. A solução deve estar correta com **múltiplas instâncias** da aplicação.
-9. As garantias de unicidade, imutabilidade e não-negatividade descritas na seção 6 devem ser aplicadas **no schema do banco**, não apenas em código de aplicação. O desenho do schema, das constraints e dos índices é parte do que está sendo avaliado.
+### Stack completa (3 instâncias atrás de um gateway)
 
----
-
-## 6. Modelo de domínio
-
-Nomes e assinaturas podem ser adaptados, desde que as garantias sejam preservadas.
-
-### 6.0 Regra de modelagem
-
-- Construtor `private` ou `protected` + **factories estáticas** (`create`, `from`, `rehydrate`);
-- a reidratação a partir do banco usa a factory `rehydrate`, que **não** revalida regras de transição — apenas reconstrói estado já persistido.
-
-Os blocos abaixo são **esqueletos de referência**: o que importa é que o estado seja encapsulado e as transições sejam explícitas.
-
-### 6.1 Money
-
-```ts
-// DTO — interface é adequada aqui
-interface MoneyProps {
-  amount: string;   // decimal string, ex.: "25.00"
-  currency: string; // ISO-4217
-}
-
-class Money {
-  private constructor(
-    private readonly value: Decimal,
-    public readonly currency: string,
-  ) {}
-
-  static from(props: MoneyProps): Money;
-  static zero(currency: string): Money;
-
-  add(other: Money): Money;
-  subtract(other: Money): Money;
-  negate(): Money;
-
-  isZero(): boolean;
-  isPositive(): boolean;
-  isNegative(): boolean;
-  isLessThan(other: Money): boolean;
-  equals(other: Money): boolean;
-
-  toJSON(): MoneyProps;
-  toString(): string;
-
-  private assertSameCurrency(other: Money): void;
-}
+```bash
+docker compose up -d --build --wait
 ```
 
-`Money` é **imutável**: toda operação retorna uma nova instância.
-
-Regras:
-
-- `amount` é **recebido e serializado como string decimal**, sempre com escala fixa de **2** casas;
-- operações entre moedas diferentes lançam erro de domínio;
-- entradas inválidas são rejeitadas: `NaN`, `Infinity`, notação científica, string vazia, mais de 2 casas decimais, valores negativos em contratos de entrada;
-- o domínio **não** depende de tipos monetários do ORM nem de decorators do NestJS;
-- na persistência, valor e moeda podem ocupar colunas separadas, desde que a representação seja exata e reidratada como `Money`.
-
-Para reduzir escopo, **todo o desafio pode assumir uma única moeda (`BRL`)**, desde que o modelo continue multi-moeda e os conflitos de moeda sejam testados.
-
-Formato nos contratos:
-
-```json
-{ "amount": "25.00", "currency": "BRL" }
-```
-
-### 6.2 Wallet (Aggregate Root)
-
-```ts
-class Wallet {
-  private constructor(
-    public readonly id: string,
-    public readonly playerId: string,
-    public readonly currency: string,
-    private _balance: Money,
-    private _version: number,
-    public readonly createdAt: Date,
-    private _updatedAt: Date,
-  ) {}
-
-  static open(props: {
-    id: string;
-    playerId: string;
-    initialBalance: Money;
-  }): Wallet;
-
-  /** Reconstrução a partir da persistência — não revalida transições. */
-  static rehydrate(state: WalletState): Wallet;
-
-  get balance(): Money { return this._balance; }
-  get version(): number { return this._version; }
-  get updatedAt(): Date { return this._updatedAt; }
-
-  // Aplicam a movimentação mantendo saldo e ledger consistentes entre si.
-  // Assinatura e retorno são decisão sua.
-  debit(/* ... */): /* ... */;
-  credit(/* ... */): /* ... */;
-
-  private assertSameCurrency(money: Money): void;
-}
-```
-
-Invariantes:
-
-- no máximo **uma wallet por `playerId` + `currency`**;
-- saldo nunca negativo;
-- **toda alteração de saldo tem um lançamento correspondente no ledger** (e vice-versa);
-- operações concorrentes não podem causar lost update;
-- a moeda da operação deve ser igual à moeda da wallet;
-- `version` inicia em `1` após a criação e **incrementa somente quando o saldo muda**.
-
-`version` é sugerido para optimistic locking, mas outra estratégia é aceita se justificada.
-
-### 6.3 WagerTransaction
-
-```ts
-enum WagerTransactionKind {
-  Opening  = "OPENING",   // interno: crédito de abertura da wallet
-  Bet      = "BET",
-  Win      = "WIN",
-  Loss     = "LOSS",
-  Refund   = "REFUND",
-  Rollback = "ROLLBACK",
-}
-
-enum WagerTransactionStatus {
-  Pending          = "PENDING",            // aceita, ainda não aplicada
-  PendingReference = "PENDING_REFERENCE",  // aguardando a transação referenciada
-  Processed        = "PROCESSED",          // aplicada (terminal)
-  Rejected         = "REJECTED",           // violação de regra de negócio (terminal)
-  Failed           = "FAILED",             // erro permanente de infraestrutura (terminal, auditável)
-}
-
-class WagerTransaction {
-  private constructor(
-    public readonly id: string,
-    public readonly providerId: string,
-    public readonly externalTransactionId: string,
-    public readonly idempotencyKey: string,
-    public readonly payloadHash: string,
-    public readonly walletId: string,
-    public readonly playerId: string,
-    public readonly roundId: string,
-    public readonly gameId: string,
-    public readonly kind: WagerTransactionKind,
-    public readonly money: Money,
-    /** id no provedor — não o id interno */
-    public readonly referenceExternalTransactionId: string | undefined,
-    public readonly createdAt: Date,
-    private _status: WagerTransactionStatus,
-    private _referenceTransactionId?: string,
-    private _failureCode?: FailureCode,
-    private _processedAt?: Date,
-  ) {}
-
-  /** Nasce em PENDING. Valida a exigência de referência por kind. */
-  static create(props: CreateWagerTransactionProps): WagerTransaction;
-  static rehydrate(state: WagerTransactionState): WagerTransaction;
-
-  get status(): WagerTransactionStatus { return this._status; }
-  get referenceTransactionId(): string | undefined { return this._referenceTransactionId; }
-  get failureCode(): FailureCode | undefined { return this._failureCode; }
-  get processedAt(): Date | undefined { return this._processedAt; }
-
-  // ---- transições (lançam InvalidTransactionStateError se o estado atual for terminal)
-  markProcessed(referenceTransactionId: string | undefined, at: Date): void;
-  markPendingReference(): void;
-  reject(code: FailureCode): void;
-  fail(code: FailureCode): void;
-
-  // ---- consultas de domínio
-  isTerminal(): boolean;
-  affectsBalance(): boolean;      // false para LOSS
-  requiresReference(): boolean;   // true para REFUND e ROLLBACK
-  matchesPayload(payloadHash: string): boolean;
-  ledgerDirectionFor(reference?: WagerTransaction): LedgerDirection;
-}
-```
-
-`PROCESSED`, `REJECTED` e `FAILED` são **terminais**: uma transação que chegou a um deles não muda mais de estado, e tentar transicioná-la é erro de programação, não caminho de negócio. Defina e documente as transições válidas.
-
-- `OPENING` é **interno**: não pode ser submetido pela API nem pela fila.
-- A mesma idempotency key com payload diferente é **conflito**, não replay.
-
-### 6.4 WalletLedgerEntry (imutável)
-
-```ts
-enum LedgerDirection { Debit = "DEBIT", Credit = "CREDIT" }
-
-class WalletLedgerEntry {
-  private constructor(
-    public readonly id: string,
-    public readonly walletId: string,
-    public readonly transactionId: string,
-    public readonly direction: LedgerDirection,
-    public readonly money: Money,
-    public readonly balanceBefore: Money,
-    public readonly balanceAfter: Money,
-    public readonly createdAt: Date,
-  ) {}
-
-  static create(props: CreateLedgerEntryProps): WalletLedgerEntry;
-  static rehydrate(state: LedgerEntryState): WalletLedgerEntry;
-
-  /** balanceBefore ± money === balanceAfter. Verificada na factory. */
-  isBalanced(): boolean;
-}
-```
-
-**Sem campos mutáveis e sem métodos de transição** — a imutabilidade é estrutural, não uma convenção. `create` valida a aritmética do lançamento.
-
-- Uma transação financeira produz **no máximo um lançamento por wallet**.
-- Operações sem efeito no saldo (`LOSS`, e qualquer transação `REJECTED`) **não geram lançamento**.
-- Ledger de **partidas dobradas** (*double-entry bookkeeping*) é diferencial opcional, não requisito.
-
-### 6.5 Inbox e Outbox
-
-```ts
-class InboxMessage {
-  private constructor(
-    public readonly messageId: string,
-    public readonly consumerName: string,
-    public readonly payloadHash: string,
-    public readonly receivedAt: Date,
-    private _processedAt?: Date,
-  ) {}
-
-  static receive(props: ReceiveInboxProps): InboxMessage;
-  static rehydrate(state: InboxMessageState): InboxMessage;
-
-  get processedAt(): Date | undefined { return this._processedAt; }
-
-  isProcessed(): boolean;
-  markProcessed(at: Date): void;
-}
-
-class OutboxMessage {
-  private constructor(
-    public readonly id: string,
-    public readonly aggregateId: string,
-    public readonly eventType: string,
-    public readonly payload: Readonly<Record<string, unknown>>,
-    public readonly occurredAt: Date,
-    private _attempts: number,
-    private _nextAttemptAt?: Date,
-    private _publishedAt?: Date,
-  ) {}
-
-  static enqueue(event: IntegrationEvent<unknown>): OutboxMessage;
-  static rehydrate(state: OutboxMessageState): OutboxMessage;
-
-  get attempts(): number { return this._attempts; }
-  get nextAttemptAt(): Date | undefined { return this._nextAttemptAt; }
-  get publishedAt(): Date | undefined { return this._publishedAt; }
-
-  isPending(): boolean;
-  isDue(now: Date): boolean;
-  markPublished(at: Date): void;
-  /** incrementa attempts e calcula o próximo nextAttemptAt (backoff) */
-  scheduleRetry(now: Date): void;
-}
-```
-
-Inbox, alteração financeira, ledger e outbox participam da **mesma transação SQL**.
-
----
-
-## 7. Regras de negócio
-
-| Operação | Efeito no saldo | Ledger | Regra principal |
-|---|---|---|---|
-| `BET` | débito | 1 entrada `DEBIT` | rejeitar se saldo insuficiente |
-| `WIN` | crédito | 1 entrada `CREDIT` | pode referenciar a `BET` da mesma rodada |
-| `LOSS` | nenhum | nenhuma | registra o resultado sem mover saldo |
-| `REFUND` | crédito | 1 entrada `CREDIT` | reverte uma `BET` `PROCESSED`, uma única vez |
-| `ROLLBACK` | inverso da referência | 1 entrada invertida | reverte uma transação `PROCESSED`, uma única vez |
-
-Regras adicionais:
-
-1. `REFUND` e `ROLLBACK` exigem `referenceExternalTransactionId`.
-2. A referência é resolvida por `(providerId, referenceExternalTransactionId)` e deve pertencer ao **mesmo provider, player, wallet, moeda e rodada**.
-3. `REFUND` só referencia `BET`. `ROLLBACK` referencia `BET`, `WIN` ou `REFUND`.
-4. Uma referência não pode ser revertida duas vezes pelo mesmo tipo de operação.
-5. O valor de `REFUND`/`ROLLBACK` deve ser **igual** ao valor da referência (reversão parcial está fora de escopo).
-6. Transação `REJECTED` não altera saldo nem gera ledger.
-7. Repetir uma operação já processada retorna **o resultado original**, incluindo o saldo observado naquele momento.
-8. Referência ausente → persistir como `PENDING_REFERENCE` e reprocessar depois (ver 7.1).
-9. Reversão que produziria saldo negativo é **rejeitada explicitamente**, com um `failureCode` distinto do de uma aposta sem saldo — são situações operacionalmente diferentes — e permanece auditável.
-
-Qualquer interpretação adicional adotada deve ser documentada.
-
-### 7.1 Referências fora de ordem
-
-- Transações `PENDING_REFERENCE` são reprocessadas por um **worker agendado** com backoff exponencial.
-- Limite de tentativas ou TTL definido e justificado por você.
-- Esgotado o limite: `REJECTED` com um `failureCode` que identifique a referência inexistente, e evento correspondente publicado.
-
-### 7.2 Códigos de falha
-
-Toda rejeição precisa carregar um `failureCode` estável e legível por máquina, suficiente para o provedor decidir se reenvia, corrige o payload ou desiste. A taxonomia é sua — defina-a e documente-a.
-
----
-
-## 8. Concorrência e ordenação
-
-A **unidade de concorrência é a `walletId`**.
-
-A solução deve manter a correção quando:
-
-- duas apostas disputam o mesmo saldo;
-- múltiplos workers recebem operações da mesma wallet;
-- wallets diferentes são processadas em paralelo;
-- **três ou mais instâncias** rodam simultaneamente.
-
-A estratégia é sua escolha — pessimistic locking, optimistic locking com retry limitado, update atômico condicionado ou uma combinação — e deve ser justificada em `ARCHITECTURE.md`.
-
-Recursos de ordenação e deduplicação do broker são **otimização**, não a garantia final: o banco continua responsável pelas invariantes.
-
-### Cenário obrigatório
-
-Saldo inicial `100.00 BRL`. Duas apostas de `80.00 BRL` processadas simultaneamente.
-
-Resultado esperado:
-
-- exatamente uma aposta `PROCESSED`;
-- a outra `REJECTED` por saldo insuficiente;
-- saldo final `20.00 BRL`;
-- exatamente **um** lançamento de débito no ledger;
-- nenhum retry duplica o débito.
-
----
-
-## 9. API HTTP
-
-Autenticação dos endpoints abaixo: ver **seção 2**.
-
-### Criar wallet
-
-```http
-POST /wallets
-```
-
-```json
-{
-  "playerId": "0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1",
-  "initialBalance": { "amount": "1000.00", "currency": "BRL" }
-}
-```
-
-O saldo inicial, quando maior que zero, gera uma transação interna `OPENING` **na mesma transação SQL**, com lançamento `CREDIT` correspondente no ledger.
-
-```json
-{
-  "id": "0192f291-27dd-7d3f-8071-5f8685deef37",
-  "playerId": "0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1",
-  "balance": { "amount": "1000.00", "currency": "BRL" },
-  "version": 1
-}
-```
-
-Criar wallet duplicada para o mesmo `playerId` + `currency` deve falhar como conflito.
-
-### Consultas
-
-```http
-GET /wallets/:walletId
-GET /wallets/:walletId/ledger?cursor=...&limit=50   # cursor estável e opaco
-GET /wagering/transactions/:transactionId
-GET /providers/:providerId/wagering/transactions/:externalTransactionId
-```
-
-### Submeter transação
-
-```http
-POST /wagering/transactions
-Idempotency-Key: provider-a:transaction-123
-```
-
-```json
-{
-  "providerId": "provider-a",
-  "externalTransactionId": "transaction-123",
-  "playerId": "0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1",
-  "walletId": "0192f291-27dd-7d3f-8071-5f8685deef37",
-  "roundId": "round-987",
-  "gameId": "fortune-chimp",
-  "kind": "BET",
-  "money": { "amount": "25.00", "currency": "BRL" }
-}
-```
-
-```json
-{
-  "transactionId": "0192f298-345e-7e38-af88-e43f851a819d",
-  "status": "PROCESSED",
-  "balance": { "amount": "975.00", "currency": "BRL" },
-  "idempotentReplay": false
-}
-```
-
-**Idempotência:**
-
-- o header `Idempotency-Key` é obrigatório e é a fonte da verdade;
-- default recomendado: `"{providerId}:{externalTransactionId}"`;
-- `payloadHash` = hash de um **JSON canônico** (chaves ordenadas) do subconjunto de campos de negócio — o header e metadados de transporte não entram no hash. O algoritmo deve estar documentado;
-- requisição idêntica → mesma resposta, `idempotentReplay: true`;
-- mesma key com payload diferente → conflito, e **não** replay.
-
-**Status HTTP:** o mapeamento é decisão sua, mas a API precisa distinguir com clareza — e de forma consistente entre todos os endpoints — payload inválido, conflito de idempotência, rejeição por regra de negócio, aceite com processamento pendente e falha transitória de infraestrutura. Colapsar essas situações em um mesmo código obriga o provedor a interpretar mensagem de erro para decidir se pode reenviar.
-
-### Reconciliação
-
-```http
-POST /wallets/:walletId/reconciliation
-```
-
-```json
-{
-  "walletId": "0192f291-27dd-7d3f-8071-5f8685deef37",
-  "storedBalance":     { "amount": "975.00", "currency": "BRL" },
-  "calculatedBalance": { "amount": "975.00", "currency": "BRL" },
-  "difference":        { "amount": "0.00",   "currency": "BRL" },
-  "consistent": true,
-  "checkedEntries": 42
-}
-```
-
-Divergências **não** são corrigidas silenciosamente: devem ser logadas, contabilizadas em métrica e sinalizadas na resposta.
-
-### Health checks
-
-```http
-GET /health/live     # processo vivo
-GET /health/ready    # PostgreSQL e SQS alcançáveis
-```
-
-Os endpoints de health **não** devem exigir autenticação.
-
----
-
-## 10. Processamento por SQS
-
-Filas:
-
-```
-wager-transactions.fifo
-wager-transactions-dlq.fifo
-```
-
-Mensagem:
-
-```json
-{
-  "messageId": "msg-123",
-  "type": "WagerTransactionRequested",
-  "occurredAt": "2026-07-29T15:00:00.000Z",
-  "data": {
-    "providerId": "provider-a",
-    "externalTransactionId": "transaction-123",
-    "idempotencyKey": "provider-a:transaction-123",
-    "playerId": "0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1",
-    "walletId": "0192f291-27dd-7d3f-8071-5f8685deef37",
-    "roundId": "round-987",
-    "gameId": "fortune-chimp",
-    "kind": "BET",
-    "money": { "amount": "25.00", "currency": "BRL" }
-  }
-}
-```
-
-O consumidor deve:
-
-- reutilizar **o mesmo use case** da entrada HTTP;
-- deduplicar via **inbox persistente** por `(consumerName, messageId)`;
-- fazer `ack` **somente após o commit**;
-- distinguir erros de **negócio** (terminal, ack), **transitórios** (retry com backoff) e **permanentes** (DLQ);
-- respeitar um limite de tentativas antes da DLQ;
-- em `SIGTERM`, concluir mensagens em andamento ou devolver a visibilidade;
-- suportar redelivery sem duplicar efeitos.
-
----
-
-## 11. Transactional Outbox
-
-A persistência da transação, a alteração de saldo, o lançamento no ledger, o registro de inbox (quando a entrada for SQS) e o evento de integração precisam ser **atômicos**: ou tudo é confirmado junto, ou nada é.
-
-Um **worker** publica os eventos pendentes e precisa funcionar com múltiplos publishers concorrentes, sem perder nem duplicar indefinidamente.
-
-Cenário que precisa funcionar:
-
-1. o PostgreSQL confirma o commit;
-2. o processo morre antes de publicar;
-3. outra instância assume o trabalho;
-4. o evento é publicado;
-5. uma publicação duplicada continua segura para o consumidor.
-
-### Eventos mínimos
-
-| Evento | Quando |
+| Serviço | Endereço |
 |---|---|
-| `WagerTransactionProcessed` | qualquer transação aplicada, inclusive `LOSS` |
-| `WagerTransactionRejected` | transação rejeitada por regra de negócio |
-| `WalletBalanceChanged` | **somente** quando o saldo muda |
-| `WagerTransactionPendingReference` | referência ausente |
+| gateway (nginx, `least_conn` entre as instâncias) | http://localhost:8080 |
+| instâncias `app-1`, `app-2`, `app-3` (acesso direto, útil para `/metrics`) | http://localhost:3001 · 3002 · 3003 |
+| LocalStack (SQS) | http://localhost:4566 |
+| PostgreSQL (`wagering`/`wagering`) | `localhost:55432` |
 
-Envelope — **classe abstrata**, com uma subclasse concreta por evento:
+O serviço `migrate` aplica as migrations antes de as instâncias subirem. As filas são criadas por [`infra/localstack/init-queues.sh`](infra/localstack/init-queues.sh). Para um tour guiado pelas garantias principais, rode contra a stack no ar:
 
-```ts
-interface IntegrationEventProps<T> {
-  eventId: string;
-  aggregateId: string;
-  correlationId: string;
-  causationId?: string;
-  occurredAt: Date;
-  data: T;
-}
-
-abstract class IntegrationEvent<T> {
-  abstract readonly eventType: string;
-  abstract readonly version: number;
-
-  readonly eventId: string;
-  readonly aggregateId: string;
-  readonly correlationId: string;
-  readonly causationId?: string;
-  readonly occurredAt: Date;
-  readonly data: Readonly<T>;
-
-  protected constructor(props: IntegrationEventProps<T>) { /* ... */ }
-
-  /** Envelope serializado gravado no payload da outbox. */
-  toJSON(): {
-    eventId: string;
-    eventType: string;
-    aggregateId: string;
-    correlationId: string;
-    causationId?: string;
-    occurredAt: string;   // ISO-8601
-    version: number;
-    data: T;
-  };
-}
+```bash
+bun install && bun run demo
 ```
 
-Exemplo de subclasse — o `eventType` e a `version` ficam **no tipo**, não em uma string solta no call site:
+### Desenvolvimento local (aplicação fora do Docker)
 
-```ts
-interface WalletBalanceChangedData {
-  walletId: string;
-  transactionId: string;
-  direction: LedgerDirection;
-  money: MoneyProps;
-  balanceBefore: MoneyProps;
-  balanceAfter: MoneyProps;
-  walletVersion: number;
-}
-
-class WalletBalanceChanged extends IntegrationEvent<WalletBalanceChangedData> {
-  readonly eventType = "WalletBalanceChanged";
-  readonly version = 1;
-
-  static from(wallet: Wallet, entry: WalletLedgerEntry, ctx: EventContext): WalletBalanceChanged;
-}
+```bash
+bun install
+bun run infra:up          # só PostgreSQL + LocalStack
+cp .env.example .env
+bun run migration:up
+bun run dev               # http://localhost:3000, com --watch
 ```
 
-`data` carrega `MoneyProps` (string decimal), nunca a instância de `Money` — o payload precisa ser JSON estável e versionável.
+## Testes
 
----
+Os testes de integração e de concorrência usam **PostgreSQL e LocalStack reais**. Nenhum dos dois é substituído por mock. Cada arquivo de teste ganha um banco próprio (clonado de um template já migrado) e filas próprias, então os arquivos não interferem entre si.
 
-## 12. Observabilidade
-
-Obrigatório:
-
-- **logs estruturados** (JSON) com `correlationId`, `messageId`, `transactionId`, `walletId`, `providerId`;
-- **sem** dados sensíveis ou payloads financeiros completos nos logs;
-- **métricas** cobrindo, no mínimo: transações por status, duplicatas detectadas, retries, mensagens em DLQ, conflitos de lock, outbox lag e latência de processamento;
-- **health checks** separados para liveness e readiness.
-
-OpenTelemetry e dashboard são opcionais.
-
----
-
-## 13. Testes obrigatórios
-
-### Unidade
-
-- operações e validações de `Money` (escala, arredondamento, entradas inválidas);
-- invariantes da `Wallet`;
-- regras de `BET`, `WIN`, `LOSS`, `REFUND`, `ROLLBACK`;
-- conflito de moeda;
-- idempotency key com payload divergente.
-
-### Integração (PostgreSQL e LocalStack/MiniStack reais em containers)
-
-- migrations e constraints;
-- atomicidade entre wallet, ledger, inbox e outbox;
-- inbox e redelivery;
-- publishers concorrentes sobre a mesma outbox;
-- retry e DLQ;
-- recuperação após reinicialização.
-
-### Concorrência (paralelismo real, não mocks sequenciais)
-
-1. a mesma aposta enviada **50 vezes em paralelo** → um único débito;
-2. operações concorrentes disputando o saldo da mesma wallet (cenário da seção 8);
-3. wallets distintas processadas em paralelo;
-4. **≥ 3 processos/instâncias** simultâneos;
-5. worker morto **depois do commit e antes do ack**;
-6. dois publishers sobre a mesma outbox;
-7. `ROLLBACK` ou `REFUND` entregue antes da referência;
-8. reinício do serviço com comprovação da consistência final.
-
-**Invariante final de todos os testes:**
-
-```
-wallet.balance == saldo reconstruído pelo ledger
+```bash
+bun run infra:up
+bun test                  # 256 testes, cerca de 50 s
+bun run test:unit         # só domínio e regras puras, sem infraestrutura (< 1 s)
+bun run test:integration
+bun run test:concurrency
+bun run typecheck
 ```
 
----
+| Requisito (seção 13) | Onde |
+|---|---|
+| `Money`, `Wallet`, regras de cada operação, conflito de moeda, payload divergente | `test/unit/**` |
+| migrations (up/down/up) e constraints | `test/integration/schema.test.ts` |
+| atomicidade entre wallet, ledger, inbox e outbox | `test/integration/atomicity.test.ts` |
+| inbox, redelivery, retry, DLQ, ordem FIFO | `test/integration/sqs-consumer.test.ts` |
+| publicadores concorrentes, crash antes e depois de publicar | `test/integration/outbox.test.ts` |
+| contrato HTTP completo, reconciliação, paginação | `test/integration/api.test.ts` |
+| 50 envios paralelos, saldo disputado (seção 8), wallets em paralelo | `test/concurrency/single-instance.test.ts` |
+| 3 processos simultâneos, worker morto entre o commit e o ack | `test/concurrency/multi-instance.test.ts` |
+| SIGKILL e SIGTERM no meio do tráfego, reinício do cluster, prova de consistência | `test/concurrency/restart.test.ts` |
 
-## 14. Avaliação — 100 pontos
+Todos os testes de integração e concorrência terminam verificando, em SQL independente do código, que `wallet.balance` é igual ao saldo reconstruído pelo ledger (mais cadeia, versões e reversões). Veja `test/support/invariants.ts`.
 
-| Área | Pontos | O que será observado |
+### Teste de carga
+
+```bash
+docker compose up -d --build --wait
+bun run test:load         # parâmetros por env: LOAD_VUS, LOAD_DURATION_SECONDS, LOAD_WALLETS, LOAD_SQS_MESSAGES...
+```
+
+Os resultados e a análise estão em [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md).
+
+## API
+
+A autenticação não foi implementada, como o desafio permite (veja `ARCHITECTURE.md` › Autenticação). O ponto de extensão é o `ProviderAuthGuard`. Os endpoints de health e `/metrics` são abertos.
+
+| Método e rota | Descrição | Respostas |
 |---|---|---|
-| Correção financeira | 20 | `Money`, saldo, ledger, reversões, reconciliação |
-| Concorrência | 20 | lost updates, hot wallet, múltiplas instâncias, locks |
-| Idempotência | 15 | dedup persistente, replay, payload conflitante |
-| Mensageria e falhas | 15 | inbox, outbox, retry, DLQ, crash recovery, shutdown |
-| Modelagem e arquitetura | 10 | invariantes encapsuladas em classes, boundaries, portas, simplicidade |
-| Testes | 10 | integração real, races, determinismo, cobertura de falhas |
-| Observabilidade | 5 | logs, métricas, health checks, diagnóstico |
-| Documentação | 5 | `README.md` com setup e comandos, `ARCHITECTURE.md` com decisões, trade-offs e limitações |
+| `POST /wallets` | abre uma wallet; saldo inicial > 0 gera um `OPENING` no ledger | 201, 400, 409 |
+| `GET /wallets/:walletId` | wallet (saldo, versão) | 200, 400, 404 |
+| `GET /wallets/:walletId/ledger?cursor=&limit=50` | ledger, mais recente primeiro, cursor opaco e estável | 200, 400, 404 |
+| `POST /wallets/:walletId/reconciliation` | saldo materializado vs. ledger, sem corrigir nada | 200, 404 |
+| `POST /wagering/transactions` (header `Idempotency-Key`) | submete uma operação | 201, 202, 400, 409, 422, 500, 503 |
+| `GET /wagering/transactions/:transactionId` | transação pelo id interno | 200, 400, 404 |
+| `GET /providers/:providerId/wagering/transactions/:externalTransactionId` | transação pelo id do provedor | 200, 400, 404 |
+| `GET /health/live` · `GET /health/ready` | processo vivo · PostgreSQL e SQS alcançáveis (503 durante o shutdown) | 200 / 503 |
+| `GET /metrics` | métricas Prometheus | 200 |
 
-### Falhas eliminatórias
+### Status HTTP: um código por situação
 
-- `number` para dinheiro;
-- saldo negativo causado por race;
-- débito ou crédito duplicado;
-- idempotência apenas em memória;
-- solução correta somente com uma instância;
-- publicação de evento antes do commit;
-- ausência de ledger auditável;
-- testes que substituem completamente PostgreSQL e SQS por mocks.
+| Código | Situação | O que o provedor faz |
+|---|---|---|
+| **201** | `PROCESSED`, aplicada | nada |
+| **202** | `PENDING_REFERENCE`, aceita e esperando a transação referenciada | consulta depois, ou reenvia a mesma chave |
+| **400** | payload ou header inválido (`VALIDATION_FAILED`, `INVALID_MONEY`, `REFERENCE_REQUIRED`…) | corrige o request |
+| **404** | recurso da URL não existe | — |
+| **409** | conflito de idempotência (`IDEMPOTENCY_KEY_REUSED`, `EXTERNAL_TRANSACTION_ID_REUSED`) ou `WALLET_ALREADY_EXISTS` | não reenvia; usa outra chave e outro id |
+| **422** | rejeição de negócio: corpo com `status: "REJECTED"` e `failureCode`; também `WALLET_NOT_FOUND` | segue o `failureCode` (`ARCHITECTURE.md` › Taxonomia) |
+| **500** | `FAILED`, falha permanente registrada para auditoria | não reenvia; escala |
+| **503** | falha transitória (banco fora, lock timeout…), com `Retry-After` | reenvia **a mesma** chave |
 
-### Diferenciais opcionais
+O replay devolve **o mesmo status e o mesmo corpo** da primeira resposta, com `idempotentReplay: true` e o header `Idempotent-Replayed: true`.
 
-Teste de carga também conta como diferencial. Se fizer, exponha como `bun run test:load` e registre ambiente, metodologia, throughput, p50/p95/p99, taxa de erro, conflitos de concorrência e outbox lag. Não há meta de RPS — a qualidade do experimento e a honestidade da análise pesam mais que o número bruto.
+```bash
+# abrir uma wallet
+curl -s localhost:8080/wallets -H 'content-type: application/json' \
+  -d '{"playerId":"0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1","initialBalance":{"amount":"1000.00","currency":"BRL"}}'
+
+# apostar (troque WALLET_ID)
+curl -s localhost:8080/wagering/transactions -H 'content-type: application/json' \
+  -H 'Idempotency-Key: provider-a:transaction-123' \
+  -d '{"providerId":"provider-a","externalTransactionId":"transaction-123","playerId":"0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1","walletId":"WALLET_ID","roundId":"round-987","gameId":"fortune-chimp","kind":"BET","money":{"amount":"25.00","currency":"BRL"}}'
+# {"transactionId":"…","status":"PROCESSED","balance":{"amount":"975.00","currency":"BRL"},"idempotentReplay":false}
+```
+
+Formato de erro, igual em todos os endpoints:
+
+```json
+{ "error": { "code": "IDEMPOTENCY_KEY_REUSED", "message": "…", "retryable": false, "details": { "transactionId": "…" } },
+  "correlationId": "01a22df9-de83-758c-97f4-2b4371608b5f" }
+```
+
+## SQS
+
+| Fila | Uso |
+|---|---|
+| `wager-transactions.fifo` | comandos de entrada (`WagerTransactionRequested`, formato da seção 10 do enunciado) |
+| `wager-transactions-dlq.fifo` | dead letters, com os atributos `deadLetterReason`, `deadLetterDetail`, `receiveCount` e `sourceMessageId` |
+| `wagering-events.fifo` | eventos de integração publicados pela outbox (`MessageGroupId` = wallet, `MessageDeduplicationId` = `eventId`) |
+
+Recomendação aos produtores: `MessageGroupId = walletId`, para que a ordem por wallet seja preservada pelo broker. A correção, porém, não depende disso. Para enviar uma mensagem à mão:
+
+```bash
+aws --endpoint-url http://localhost:4566 --region us-east-1 sqs send-message \
+  --queue-url http://localhost:4566/queue/us-east-1/000000000000/wager-transactions.fifo \
+  --message-group-id WALLET_ID --message-deduplication-id msg-123 \
+  --message-body '{"messageId":"msg-123","type":"WagerTransactionRequested","occurredAt":"2026-07-29T15:00:00.000Z","data":{…}}'
+```
+
+## Observabilidade
+
+- **Logs JSON** (pino) com `correlationId`, `requestId`, `messageId`, `transactionId`, `walletId`, `providerId` e `instance`, propagados por `AsyncLocalStorage`. Valores monetários e payloads são removidos (redaction), mesmo que alguém tente logá-los.
+- **Métricas** (`GET /metrics`):
+  - transações por status, tipo e `failureCode` (`wagering_transactions_total`);
+  - replays (`wagering_idempotent_replays_total`);
+  - duplicatas da inbox (`wagering_inbox_duplicates_total`);
+  - conflitos de idempotência (`wagering_idempotency_conflicts_total`);
+  - retries (`wagering_retries_total`);
+  - conflitos de lock (`wagering_concurrency_conflicts_total`);
+  - espera pelo lock da wallet (`wagering_wallet_lock_wait_seconds`);
+  - latência (`wagering_processing_duration_seconds`);
+  - mensagens SQS por desfecho (`sqs_messages_total`);
+  - DLQ (`sqs_dead_lettered_total`, `sqs_dlq_messages`);
+  - outbox (`outbox_lag_seconds`, `outbox_pending_messages`, `outbox_publish_delay_seconds`);
+  - reconciliação (`wagering_reconciliation_divergences_total`).
+- **Health:** `/health/live` (processo) e `/health/ready` (PostgreSQL + SQS, e 503 assim que o SIGTERM chega).
+
+## Configuração
+
+Todas as variáveis são validadas com zod na inicialização ([`src/infrastructure/config/app-config.ts`](src/infrastructure/config/app-config.ts)). As principais:
+
+| Variável | Padrão | |
+|---|---|---|
+| `DATABASE_URL` | — | obrigatória |
+| `APP_ROLES` | `api,consumer,outbox-relay,reference-resolver` | o que esta instância executa |
+| `DB_POOL_MAX` · `DB_LOCK_TIMEOUT_MS` · `DB_STATEMENT_TIMEOUT_MS` | 20 · 5000 · 15000 | |
+| `AWS_ENDPOINT_URL` | — | LocalStack: `http://localhost:4566` |
+| `SQS_MAX_ATTEMPTS` · `SQS_RETRY_BASE_SECONDS` · `SQS_RETRY_MAX_SECONDS` | 5 · 1 · 60 | retry com backoff antes da DLQ |
+| `SQS_POLLERS` · `SQS_VISIBILITY_TIMEOUT_SECONDS` | 2 · 30 | |
+| `REFERENCE_MAX_ATTEMPTS` · `REFERENCE_RETRY_BASE_MS` · `REFERENCE_RETRY_MAX_MS` | 12 · 500 · 60000 | janela de cerca de 5 min para a referência chegar |
+| `OUTBOX_POLL_INTERVAL_MS` · `OUTBOX_BATCH_SIZE` · `OUTBOX_PUBLISH_LANES` | 250 · 100 · 4 | lanes publicam em paralelo, cada agregado sempre na mesma lane |
+| `SHUTDOWN_TIMEOUT_MS` | 25000 | prazo do shutdown gracioso |
+
+## Estrutura
+
+```
+src/
+  domain/            Money, Wallet, WalletLedgerEntry, WagerTransaction, WagerSettlementService,
+                     InboxMessage, OutboxMessage, IntegrationEvent e eventos; sem framework e sem ORM
+  application/       casos de uso, portas (UnitOfWork, repositórios, Clock, Metrics…), idempotência, erros
+  infrastructure/
+    persistence/     MikroORM (EntitySchema + mappers), unit of work, migrations, tradução de erros do PG
+    messaging/       cliente SQS, consumidor, publicador da outbox
+    http/            controllers, presenters, filtro de erros, contexto de requisição, guard de auth
+    observability/   logs, métricas, health
+    workers/         loop de polling do relay e do resolvedor de referências
+    nest/            composição (módulo Nest, ciclo de vida, shutdown)
+scripts/             migrate.ts, demo.ts
+test/                unit · integration · concurrency · load · support
+infra/               init das filas (LocalStack) e gateway (nginx)
+```
+
+## Comandos
+
+| Comando | |
+|---|---|
+| `bun run migration:up` / `migration:down` / `migration:status` | migrations versionadas e reversíveis (`down -- --all` reverte tudo) |
+| `bun run infra:up` / `infra:down` | PostgreSQL + LocalStack (`down` apaga os volumes) |
+| `bun run stack:up` | stack completa com build |
+| `bun run demo` | tour guiado contra a stack |
+| `bun run typecheck` | `tsc --noEmit` em modo estrito |
